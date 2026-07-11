@@ -100,10 +100,17 @@ async fn shutdown(
         return (StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
-    info!("valid shutdown request authenticated, invoking systemctl poweroff");
+    info!("valid shutdown request authenticated, stopping containers before poweroff");
 
-    // This process must run as an unprivileged user with a sudoers rule
-    // scoped to exactly this one command (see deploy/sudoers.d file).
+    if let Err(e) = stop_all_docker_containers() {
+        warn!("docker stop phase failed, aborting poweroff: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to stop containers");
+    }
+
+    info!("docker stop phase completed, invoking systemctl poweroff");
+
+    // This process must run as an unprivileged user with sudoers rules
+    // scoped to only the commands it needs.
     match Command::new("sudo")
         .args(["/usr/bin/systemctl", "poweroff"])
         .status()
@@ -117,5 +124,41 @@ async fn shutdown(
             warn!("failed to invoke shutdown command: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "shutdown command failed")
         }
+    }
+}
+
+fn stop_all_docker_containers() -> Result<(), String> {
+    let ps_output = Command::new("sudo")
+        .args(["/usr/bin/docker", "ps", "-q"])
+        .output()
+        .map_err(|e| format!("failed to invoke docker ps: {e}"))?;
+
+    if !ps_output.status.success() {
+        let stderr = String::from_utf8_lossy(&ps_output.stderr);
+        return Err(format!("docker ps exited non-zero: {stderr}"));
+    }
+
+    let stdout = String::from_utf8_lossy(&ps_output.stdout);
+    let ids: Vec<&str> = stdout.lines().filter(|s| !s.trim().is_empty()).collect();
+
+    if ids.is_empty() {
+        info!("no running docker containers found");
+        return Ok(());
+    }
+
+    info!("stopping {} running docker container(s)", ids.len());
+
+    let mut stop_cmd = Command::new("sudo");
+    stop_cmd.args(["/usr/bin/docker", "stop"]);
+    stop_cmd.args(&ids);
+
+    let stop_status = stop_cmd
+        .status()
+        .map_err(|e| format!("failed to invoke docker stop: {e}"))?;
+
+    if stop_status.success() {
+        Ok(())
+    } else {
+        Err(format!("docker stop exited with status: {stop_status}"))
     }
 }

@@ -2,4 +2,4 @@
 #   sudo install -m 0440 sudoers.d_ups-shutdown-svc /etc/sudoers.d/ups-shutdown-svc
 #   sudo visudo -c   # validate syntax before trusting it
 
-shutdownsvc ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff
+shutdownsvc ALL=(root) NOPASSWD: /usr/bin/docker ps -q, /usr/bin/docker stop *, /usr/bin/systemctl poweroff
