@@ -1,0 +1,24 @@
+[Unit]
+Description=UPS shutdown HTTP service
+After=network.target
+
+[Service]
+Type=simple
+User=shutdownsvc
+Group=shutdownsvc
+ExecStart=/opt/ups-shutdown-svc/ups-shutdown-svc
+Environment=SHUTDOWN_TOKEN=REPLACE_WITH_OUTPUT_OF_openssl_rand_-hex_32
+Environment=BIND_ADDR=<host-ip>:8787
+Restart=on-failure
+RestartSec=5
+
+# Hardening — but NOT NoNewPrivileges=true, since this process must be able
+# to gain privilege via `sudo systemctl poweroff`. Setting it true would
+# silently break the one thing this service exists to do.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

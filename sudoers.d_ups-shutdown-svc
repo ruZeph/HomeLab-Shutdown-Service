@@ -1,0 +1,5 @@
+# Install as /etc/sudoers.d/ups-shutdown-svc with mode 0440:
+#   sudo install -m 0440 sudoers.d_ups-shutdown-svc /etc/sudoers.d/ups-shutdown-svc
+#   sudo visudo -c   # validate syntax before trusting it
+
+shutdownsvc ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff
