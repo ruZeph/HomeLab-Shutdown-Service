@@ -2,6 +2,12 @@
 name = "ups-shutdown-svc"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Small HTTP service for controlled host shutdown from a LAN client (e.g. an ESP32 UPS monitor)"
+license = "MIT"
+readme = "README.md"
+keywords = ["ups", "shutdown", "systemd", "http", "homelab"]
+categories = ["command-line-utilities"]
 
 # Release profile tuned for a tiny static-ish binary
 [profile.release]
@@ -13,9 +19,10 @@ panic = "abort"
 
 [dependencies]
 axum = "0.8.9"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "process", "time"] }
 subtle = "2.5"
 governor = "0.10.4"
 sha2 = "0.11.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"

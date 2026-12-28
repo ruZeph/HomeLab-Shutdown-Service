@@ -1,15 +1,32 @@
 [Unit]
 Description=UPS shutdown HTTP service
-After=network.target
+# The service must come up after the LAN interface has an address. With a
+# DHCP lease this is the difference between binding and a bind-retry loop.
+Wants=network-online.target
+After=network-online.target
+# Keep restarting forever on misconfiguration; never enter a failed state.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=shutdownsvc
 Group=shutdownsvc
 ExecStart=/opt/ups-shutdown-svc/ups-shutdown-svc
-Environment=SHUTDOWN_TOKEN=REPLACE_WITH_OUTPUT_OF_openssl_rand_-hex_32
-Environment=BIND_ADDR=<host-ip>:8787
-Restart=on-failure
+
+# The bearer token is passed as a systemd credential, not an environment
+# variable: systemd reads this root-only file at start and gives the service a
+# private 0400 copy in a tmpfs. The token therefore never appears in
+# /proc/<pid>/environ or `systemctl show -p Environment`, and nothing logs it.
+# Install/rotate the file with ./deploy.sh.
+LoadCredential=shutdown_token:/etc/ups-shutdown-svc.token
+# Not a secret, so it stays here. Bind all interfaces: firewall rules should
+# scope port 8787 to your LAN, and a hardcoded DHCP address breaks the unit
+# whenever the lease changes.
+Environment=BIND_ADDR=0.0.0.0:8787
+
+# always, not on-failure: a failed bind or a missing token/credential should be
+# retried forever instead of leaving the host with no shutdown path.
+Restart=always
 RestartSec=5
 
 # Hardening — but NOT NoNewPrivileges=true, since this process must be able
@@ -19,6 +36,19 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=false
+
+# Additional low-risk hardening. AF_UNIX is required for sudo/docker/systemctl
+# sockets, so it stays allowed alongside IPv4/IPv6.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

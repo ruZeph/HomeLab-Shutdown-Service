@@ -1,1 +1,8 @@
 /target
+# Real secrets must never be committed. The deployed token file and any
+# legacy env file live in /etc, but guard against copies landing here.
+ups-shutdown-svc.token
+ups-shutdown-svc.env
+*.token
+.env
+*.bak
