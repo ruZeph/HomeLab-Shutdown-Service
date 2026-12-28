@@ -1,259 +1,181 @@
 # ups-shutdown-svc
 
-Small Rust HTTP service for controlled host shutdown from a LAN client (for
-example, an ESP32 UPS monitor).
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
+![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg?style=flat-square)
+![systemd 247+](https://img.shields.io/badge/systemd-%E2%89%A5247-555.svg?style=flat-square)
 
-On a valid shutdown request, it performs this sequence:
+Small Rust HTTP service that turns an authenticated POST into a host shutdown:
+stop running Docker containers, then call `systemctl poweroff`. It replies `202`
+before doing the slow work, for LAN clients such as an ESP32 UPS monitor.
 
-1. reply `202` immediately and continue in the background
-2. stop running Docker containers (`docker stop -t 30`, 60s hard timeout)
-3. power off the host
+**Contents:** [How it works](#how-it-works) · [API](#api) · [Configuration](#configuration) · [Install with systemd](#install-with-systemd) · [Security notes](#security-notes) · [Operations](#operations) · [Build and test](#build-and-test) · [License](#license)
 
-Authentication is bearer-token based, and tokens are compared as SHA-256
-hashes in constant time. The rate limiter is only consumed by *authenticated*
-requests, so an unauthenticated LAN client cannot exhaust the quota and lock
-out the UPS controller. Duplicate requests while a shutdown is already in
-progress are acknowledged without consuming quota.
+## How it works
+
+Requests need `Authorization: Bearer <token>`. Only the token's SHA-256 hash is
+kept in memory and compared in constant time. The rate limiter runs after auth
+succeeds, so unauthenticated traffic cannot burn the 5 requests/minute budget.
+
+1. Return `202` with body `shutting down`.
+2. Wait 200 ms so the reply leaves the socket, then start the shutdown task.
+3. Run `sudo -n /usr/bin/docker ps -q`, then `sudo -n /usr/bin/docker stop -t 30 <ids>` if containers are running.
+4. Run `sudo -n /usr/bin/systemctl poweroff`.
+
+Each privileged command runs in its own process group; on timeout the whole
+group (`sudo` plus `docker`/`systemctl`) gets `SIGKILL`. Docker failures are
+logged and poweroff still runs by default; `STRICT_DOCKER_STOP=1` makes them
+abort instead. A failed `systemctl poweroff` logs recovery commands and resets
+state immediately. After a successful poweroff, state stays busy until the host
+goes down or 120 s pass (then it logs a warning and allows retries). On
+`SIGTERM`/Ctrl-C the HTTP server stops and waits for any in-flight shutdown.
+
+| Timing / limit | Value |
+| --- | --- |
+| Reply flush delay | 200 ms |
+| `docker ps` timeout | 10 s |
+| `docker stop` grace / timeout | 30 s per container / 60 s overall |
+| `systemctl poweroff` timeout | 30 s |
+| Retry window after successful poweroff | 120 s |
+| Bind retries (`AddrInUse`, `AddrNotAvailable`) | 10 attempts, 2 s apart |
+| Rate limit / `Retry-After` | 5/min global, authenticated only / 12 s |
+| systemd `RestartSec` | 5 s |
 
 ## API
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /health` | `200 ok` when idle, `503 shutting down` while a shutdown flow is in progress |
-| `POST /api/v1/host/poweroff` | Requires `Authorization: Bearer <token>` (scheme is case-insensitive) |
+Plain-text responses. No request body is read. Auth scheme is case-insensitive
+(`bearer` works) and the token is trimmed. Auth outcomes are logged with the
+caller's peer IP; the token is never logged.
 
-Expected responses from `POST /api/v1/host/poweroff`:
+| Request | Status | Body | Headers / notes |
+| --- | --- | --- | --- |
+| `GET /health` | `200` | `ok` | idle, no auth |
+| `GET /health` | `503` | `shutting down` | shutdown accepted until failure, or until 120 s after successful poweroff |
+| `POST /api/v1/host/poweroff` | `202` | `shutting down` | valid token, shutdown started |
+| `POST /api/v1/host/poweroff` | `202` | `already in progress` | shutdown active; no quota used |
+| `POST /api/v1/host/poweroff` | `401` | `unauthorized` | `WWW-Authenticate: Bearer`; missing/malformed header, wrong scheme, or bad token |
+| `POST /api/v1/host/poweroff` | `429` | `rate limited` | `Retry-After: 12`; over the 5/min limit |
+| Unknown path / wrong method | `404` / `405` | axum default | e.g. `GET /api/v1/host/poweroff` returns `405` |
 
-- `202 accepted`: shutdown flow started (`shutting down`), or a shutdown is
-  already running (`already in progress`)
-- `401 unauthorized`: missing/wrong token; includes `WWW-Authenticate: Bearer`
-- `429 too many requests`: over rate limit (global 5/min, authenticated only);
-  includes `Retry-After`
-- `404` any other path/method
-
-`202` is returned before any container is touched. Each auth outcome is logged
-with the caller's peer address.
+There is no second response after `202`.
 
 ## Configuration
 
-| Env var | Default | Meaning |
-|---|---|---|
-| `BIND_ADDR` | `0.0.0.0:8787` | Listen address. Malformed values fail fast; transient bind failures (`AddrInUse`, `AddrNotAvailable`) are retried up to 10 times, 2s apart. |
-| `SHUTDOWN_TOKEN` | (none) | Bearer token fallback for manual/container runs. Under systemd the token is read from a credential instead (see below). |
-| `CREDENTIALS_DIRECTORY` | (systemd sets it) | If `$CREDENTIALS_DIRECTORY/shutdown_token` exists, it is preferred over `SHUTDOWN_TOKEN`. |
-| `STRICT_DOCKER_STOP` | `0` | Set to `1`/`true` to abort poweroff on any Docker failure. Default is best-effort: log the failure and still power off, so a UPS event cannot leave the host running on battery because one container misbehaved. |
-| `RUST_LOG` | `info` | `tracing` filter for the service logs. |
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `BIND_ADDR` | `0.0.0.0:8787` | Syntax/permission errors exit 1; only `AddrInUse` and `AddrNotAvailable` are retried. |
+| `CREDENTIALS_DIRECTORY` | set by systemd | If `$CREDENTIALS_DIRECTORY/shutdown_token` exists, it wins over `SHUTDOWN_TOKEN`. |
+| `SHUTDOWN_TOKEN` | unset | Fallback token for manual/container runs. Trimmed; 32+ printable non-whitespace ASCII characters. |
+| `STRICT_DOCKER_STOP` | false | True for `1`, `true`, `yes`, `on` (trimmed, case-insensitive). |
+| `RUST_LOG` | `info` | `tracing` filter. |
 
-## Prerequisites
+A missing/invalid token or malformed `BIND_ADDR` exits 1. With
+`Restart=always` and `StartLimitIntervalSec=0`, systemd retries every 5 s.
 
-- Linux with systemd (>= 247 for `LoadCredential=`), running `deploy.sh`
-- `bash`, `sudo`, `visudo`, `systemctl`, `useradd`
-- Docker CLI at `/usr/bin/docker`, `systemctl` at `/usr/bin/systemctl`
-  (the sudoers rule uses absolute paths)
-- Rust >= 1.85 to build from source (`edition = "2024"`), or pass
-  `--no-build` with a prebuilt `target/release/ups-shutdown-svc`
-- `curl` (optional, used for the post-install health check)
-- `openssl` or `/dev/urandom` (for generating a token; `--token-file` can supply one)
+## Install with systemd
 
-## Install (native systemd)
-
-Run from the repository root:
+Requires Linux with systemd >= 247 (`LoadCredential=`), `bash`, `sudo`,
+`visudo`, `systemctl`, `useradd`, `install`, `mktemp`, and Rust >= 1.85 to
+build. The sudoers rule and service call `/usr/bin/sudo`, `/usr/bin/docker`, and
+`/usr/bin/systemctl`. `curl` is optional for the health check; token generation
+uses `openssl` or `/dev/urandom`.
 
 ```bash
 ./deploy.sh
 ```
 
-The script prompts for a bearer token on your terminal (press Enter to have one
-generated), then elevates with `sudo` and takes care of the rest:
+Run it as your user, not `sudo ./deploy.sh`: it builds as you, then re-execs
+through `sudo` with `--no-build`. Running as root without `--no-build` is
+refused so cargo cannot leave root-owned files in the checkout.
 
-1. `cargo build --release` (as *you*, not as root)
-2. creates the `shutdownsvc` system user
-3. installs the binary to `/opt/ups-shutdown-svc/ups-shutdown-svc`
-4. validates and installs `/etc/sudoers.d/ups-shutdown-svc`
-5. writes the token to `/etc/ups-shutdown-svc.token` (`0400 root:root`)
-6. installs the unit, `daemon-reload`, `enable`, (re)start
-7. waits for the unit's `/health` URL (derived from `BIND_ADDR`) to pass
+It creates system user `shutdownsvc` (no home, `nologin`) and installs:
 
-Options:
+| Path | Mode | Purpose |
+| --- | --- | --- |
+| `/opt/ups-shutdown-svc/ups-shutdown-svc` | `0755` | binary |
+| `/etc/systemd/system/ups-shutdown-svc.service` | `0644` | unit |
+| `/etc/sudoers.d/ups-shutdown-svc` | `0440` | sudoers rule |
+| `/etc/ups-shutdown-svc.token` | `0400` | token, `root:root` |
+| `/etc/systemd/system/ups-shutdown-svc.service.bak` | `0600` | backup of the previous unit on reinstall |
 
-| flag | effect |
-|---|---|
-| `--token-file PATH` | read the token from the first line of `PATH` (`-` = stdin) instead of prompting |
-| `--rotate` | generate a new token even if one is already installed |
-| `--no-build` | reuse `target/release/ups-shutdown-svc` |
-| `--help` | usage |
+`visudo` validates the rule before and after install. Installed rule:
 
-Re-running is safe: the installed token is kept unless you pass `--rotate`.
-Do not run `deploy.sh` directly with `sudo` without `--no-build`: it refuses to
-build as root so cargo cannot leave root-owned files in your checkout.
+```text
+shutdownsvc ALL=(root) NOPASSWD: /usr/bin/docker ps -q, /usr/bin/docker stop *, /usr/bin/systemctl poweroff
+```
 
-### Token handling
+| Flag | Effect |
+| --- | --- |
+| `--token-file PATH` | Read first line of `PATH` (`-` = stdin) instead of reusing or prompting. |
+| `--rotate` | Don't reuse the installed token; prompt (paste or Enter to generate) or use `--token-file`. |
+| `--no-build` | Skip `cargo build --release`; reuse `target/release/ups-shutdown-svc`. |
+| `-h`, `--help` | Usage. |
 
-The unit carries no secret. It uses a systemd credential:
+Token handling:
+
+- On a terminal, `deploy.sh` prompts on `/dev/tty` and prints the token there only, never stdout/stderr. Without a terminal it reuses the token file if present, otherwise it needs `--token-file`.
+- Generate manually with `openssl rand -hex 32` (64 hex chars); tokens need 32+ printable non-whitespace ASCII chars.
+- Re-runs reuse `/etc/ups-shutdown-svc.token` and print it again on the terminal; `--rotate` replaces it. Read it with `sudo cat /etc/ups-shutdown-svc.token`.
+- The token never goes on a command line or into the journal.
+
+The unit uses a systemd credential instead of an environment variable:
 
 ```ini
 LoadCredential=shutdown_token:/etc/ups-shutdown-svc.token
 ```
 
-systemd reads that root-only file when the unit starts and hands the service a
-private `0400` copy in a tmpfs (`$CREDENTIALS_DIRECTORY`). Consequences:
+systemd copies the root-only file into a private tmpfs credential directory, so
+the token is not in `/proc/<pid>/environ`, `systemctl show -p Environment`, the
+unit file, or `journalctl`. `SHUTDOWN_TOKEN` is only a fallback for
+manual/container runs.
 
-- the token is **not** in the process environment — not in
-  `/proc/<pid>/environ`, not in `systemctl show -p Environment`;
-- the token is **not** in the unit file, so it is not in `journalctl -u
-  ups-shutdown-svc` or any unit dump;
-- the token is **never** on a command line, so `sudo`, `auditd` and `ps`
-  cannot capture it;
-- `deploy.sh` writes it to `/dev/tty` only (never stdout/stderr), so
-  redirecting or piping the script's output cannot capture it. It prints
-  nothing if no terminal is attached. Re-running reprints the stored token;
-  pass `--rotate` to replace it.
+| Unit setting | Value |
+| --- | --- |
+| `User` / `Group` | `shutdownsvc` / `shutdownsvc` |
+| `ExecStart` | `/opt/ups-shutdown-svc/ups-shutdown-svc` |
+| `Environment` | `BIND_ADDR=0.0.0.0:8787` |
+| `Restart` / `RestartSec` | `always` / `5` |
+| `StartLimitIntervalSec` | `0` |
+| `Wants` / `After` | `network-online.target` |
 
-To read or rotate it later:
+Hardening: `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`,
+kernel/control-group/clock/hostname protections, `RestrictNamespaces=true`,
+`RestrictRealtime=true`, `LockPersonality=true`, and
+`RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`.
+`NoNewPrivileges=false` is intentional because the service needs `sudo`.
 
-```bash
-sudo cat /etc/ups-shutdown-svc.token   # shows it on your terminal only
-./deploy.sh --rotate                   # generate a new one, then update the client
-```
+The post-install health check probes the host and port from the unit's
+`BIND_ADDR` (wildcards map to loopback): 20 tries, 0.5 s apart, 2 s curl timeout
+each. Without `curl` it logs a warning and skips the check.
 
-For running the binary by hand or in a container, `SHUTDOWN_TOKEN` is still
-accepted as a fallback.
+## Security notes
 
-## Security model
-
-This service can power off the host and stop its containers. Treat the bearer
-token as a shutdown credential.
-
-- **Network scope**: the service binds all interfaces by default; restrict
-  port 8787 to your LAN (or a VPN) with the host firewall. It speaks plain
-  HTTP — do not expose it to the internet without a TLS-terminating tunnel or
-  reverse proxy.
-- **Token**: generated random and at least 32 characters; only hashes are
-  kept in memory; comparison is constant-time (`subtle`); tokens with
-  whitespace/non-printable characters are rejected at startup.
-- **Least privilege**: the service runs as the unprivileged `shutdownsvc`
-  user; `/etc/sudoers.d/ups-shutdown-svc` allows only `docker ps -q`,
-  `docker stop *`, and `systemctl poweroff` without a password.
-- **Rate limiting**: global 5 authenticated requests/minute; unauthenticated
-  requests never consume that budget.
-- **Deploy script**: `deploy.sh` runs as root and installs files from your
-  checkout, so only run it from a checkout you trust.
-
-## Trigger Shutdown
-
-Use the shutdown endpoint with the configured token:
+- Anyone with the token who can reach the port can stop containers and power off the host. Treat it as a shutdown credential.
+- Plain HTTP, bound to `0.0.0.0:8787` by default. Restrict port 8787 to your LAN or VPN; do not expose it to the internet without TLS/tunnel termination.
+- `/health` is unauthenticated and only reports `ok` or `shutting down`.
+- The service runs as unprivileged `shutdownsvc` with a narrow sudoers rule. `deploy.sh` runs as root from your checkout, so only run a copy you trust.
 
 ```bash
-curl -i -X POST "http://<host-ip>:8787/api/v1/host/poweroff" \
-  -H "Authorization: Bearer <your-token>"
-```
-
-Health check:
-
-```bash
-curl -i "http://<host-ip>:8787/health"
-```
-
-Open the firewall for your LAN (Fedora firewalld example):
-
-```bash
-sudo firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=<lan-cidr> port protocol=tcp port=8787 accept'
+sudo firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=<lan-cidr> port protocol=tcp port 8787 accept'
 sudo firewall-cmd --reload
 ```
 
-## Migrating a host that used the old unit
-
-A unit that carried `Environment=SHUTDOWN_TOKEN=...` in a mode-0644 file leaked
-the token to every local user, so treat it as compromised. Just run
-`./deploy.sh` on that host: it notices the old secret, refuses to back it up,
-installs the credential-based unit, removes the legacy
-`/etc/ups-shutdown-svc.env`, and issues a fresh token. Push the token the
-script prints to the UPS client.
-
-## Update After Code Changes
+## Operations
 
 ```bash
-./deploy.sh --no-build     # or plain ./deploy.sh to rebuild first
-```
+# Trigger shutdown
+curl -i -X POST "http://<host-ip>:8787/api/v1/host/poweroff" -H "Authorization: Bearer <token>"
+# Health check
+curl -i "http://<host-ip>:8787/health"
 
-The token is preserved across deploys; the script restarts the service and
-waits for `/health` before reporting success.
-
-## Development and tests
-
-```bash
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-bash -n deploy.sh
-shellcheck deploy.sh   # if installed
-```
-
-GitHub Actions runs the same checks on push and pull request.
-
-## Operation notes
-
-- The `202` is sent before any container work; the shutdown then runs in the
-  background (`docker stop -t 30` per container, 60s overall budget, 30s for
-  `systemctl poweroff`). Callers should not wait for a second reply.
-- On timeout, the entire child process group (`sudo` + `docker`/`systemctl`)
-  is killed so grandchildren do not outlive the timeout.
-- A second authenticated request while a shutdown is running gets
-  `202 already in progress` instead of starting a competing shutdown, and does
-  not consume rate-limit quota.
-- **Docker failures**: by default the service logs the error and still powers
-  off (best effort), because during a UPS event the host should not stay on
-  battery due to one misbehaving container. Set `STRICT_DOCKER_STOP=1` (for
-  example with `Environment=STRICT_DOCKER_STOP=1` in the unit) to abort
-  poweroff on any Docker failure for manual inspection.
-- If `systemctl poweroff` fails, the service logs an `error!` describing manual
-  recovery (`sudo /usr/bin/systemctl poweroff`, or restarting containers) and
-  re-enables the endpoint for a retry.
-- If `systemctl poweroff` returns success but the host is still up after 120s
-  (for example a logind inhibitor silently blocked shutdown), the service logs
-  a warning and resets its in-progress flag so a retry is possible.
-- On `SIGTERM`/Ctrl-C (including `systemctl restart ups-shutdown-svc`), the
-  HTTP server stops gracefully and any in-flight shutdown flow is allowed to
-  finish before the process exits.
-- `/health` returns `503 shutting down` while the shutdown flow is running.
-- If the token is missing/invalid or the bind address is malformed, the
-  service exits non-zero and systemd restarts it every 5s — no core dumps.
-  Transient bind failures (`AddrInUse`, `AddrNotAvailable`) are retried up to
-  10 times (2s apart) so a late DHCP lease resolves itself.
-- Nothing the service logs contains the token: it is loaded from a systemd
-  credential and never printed, so `journalctl -u ups-shutdown-svc` is safe to
-  share when reconstructing an incident.
-
-## Logs
-
-Current boot logs:
-
-```bash
+# Logs: current boot, previous boot, follow
 journalctl -u ups-shutdown-svc -b --no-pager -l
-```
-
-Previous boot logs (useful after a poweroff event):
-
-```bash
 journalctl -u ups-shutdown-svc -b -1 --no-pager -l
-```
-
-Live tail:
-
-```bash
 journalctl -u ups-shutdown-svc -f
 ```
 
-## Recovery (bad unit edits)
-
-Re-run the deploy script — it reinstalls the unit, the sudoers rule, the token
-file and the binary, and refuses to install a unit that contains a secret:
-
-```bash
-./deploy.sh
-```
-
-If the service will not start, check what it is complaining about:
+Recovery after a failed poweroff: run `sudo /usr/bin/systemctl poweroff`, or
+restart containers with `sudo docker start <id>`. Re-running `./deploy.sh`
+restores the managed binary, unit, sudoers rule, and token file.
 
 ```bash
 systemctl status ups-shutdown-svc --no-pager -l
@@ -262,9 +184,35 @@ stat -c '%a %U:%G %n' /etc/ups-shutdown-svc.token   # must be 0400 root:root
 sudo visudo -c
 ```
 
-The previous unit, when it did not contain a token, is kept at
-`/etc/systemd/system/ups-shutdown-svc.service.bak`.
+## Build and test
+
+```text
+src/main.rs                    service + 10 unit tests
+deploy.sh                      build/install helper
+ups-shutdown-svc.service       systemd unit
+sudoers.d_ups-shutdown-svc     sudoers rule
+.github/workflows/ci.yml       CI
+Cargo.toml / Cargo.lock        manifest + locked versions
+```
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+bash -n deploy.sh && shellcheck deploy.sh
+```
+
+CI runs the same checks. Tests cover auth parsing/rejection, duplicate requests
+and quota, rate limiting, `/health`, token validation, and flag parsing.
+
+Rust edition 2024, minimum Rust 1.85. Release profile: `opt-level = "z"`, LTO,
+1 codegen unit, stripped, `panic = "abort"`. Direct deps resolved in
+`Cargo.lock`: `axum` 0.8.9, `tokio` 1.52.3 (`rt-multi-thread`, `macros`,
+`signal`, `net`, `process`, `time`), `governor` 0.10.4, `sha2` 0.11.0,
+`subtle` 2.6.1, `tracing` 0.1.44, `tracing-subscriber` 0.3.23 (`env-filter`),
+`libc` 0.2.186.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
